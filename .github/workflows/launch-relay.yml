@@ -1,0 +1,71 @@
+# Fetches launch data from Launch Library 2 (The Space Devs) and hands it to Plume's backend.
+#
+# Why this lives in its own public repo: LL2's free limit (15 requests/hour) is per internet
+# address, and Cloudflare Workers share addresses with countless other apps, so the backend's
+# own requests are mostly throttled. Each GitHub run gets a fresh address, and public repos get
+# free Actions minutes. The backend decides what to fetch and stores the result; this job only
+# carries it across. A Launch Library 2 supporter key on the backend would make it unnecessary.
+
+name: Launch data relay
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *" # every 15 minutes, off the busy top of the hour
+    - cron: "0 12 1 * *" # monthly keep-alive (see the keepalive job)
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: launch-relay
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    if: github.event.schedule != '0 12 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Fetch from Launch Library 2 and hand to the backend
+        env:
+          PLUME_API: https://plume-api.plume-backend.workers.dev
+          INGEST_SECRET: ${{ secrets.PLUME_INGEST_SECRET }}
+        run: |
+          set -euo pipefail
+          plan=$(curl -fsS -H "x-ingest-secret: $INGEST_SECRET" "$PLUME_API/v1/relay/next")
+          url=$(jq -r '.url' <<<"$plan")
+          if [ "$url" = "null" ]; then
+            echo "Data is already fresh: $(jq -r '.reason' <<<"$plan")"
+            exit 0
+          fi
+          mode=$(jq -r '.mode' <<<"$plan")
+          echo "Fetching ($mode): $url"
+          code=$(curl -sS -o page.json -w '%{http_code}' \
+            -H 'Accept: application/json' -A 'Plume/0.1 (launch visibility app)' "$url")
+          if [ "$code" = "429" ]; then
+            echo "::warning::Launch Library 2 throttled this runner; the next run will try again."
+            exit 0
+          fi
+          if [ "$code" != "200" ]; then
+            echo "::error::Launch Library 2 returned HTTP $code"
+            exit 1
+          fi
+          jq -c --arg mode "$mode" --arg url "$url" '{mode: $mode, url: $url, page: .}' page.json > body.json
+          curl -fsS -X POST "$PLUME_API/v1/relay/result" \
+            -H "x-ingest-secret: $INGEST_SECRET" -H 'Content-Type: application/json' \
+            --data-binary @body.json
+          echo
+
+  # GitHub pauses scheduled workflows in public repos after 60 days without activity.
+  # Re-enabling the workflow through the API once a month resets that clock, with no commits.
+  keepalive:
+    if: github.event.schedule == '0 12 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Keep the schedule active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/launch-relay.yml/enable"
